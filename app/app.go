@@ -39,6 +39,7 @@ import (
 	"github.com/prometheus/alertmanager/dispatch"
 	"github.com/prometheus/alertmanager/eventrecorder"
 	"github.com/prometheus/alertmanager/httpserver"
+	"github.com/prometheus/alertmanager/internal/kubestate"
 	"github.com/prometheus/alertmanager/nflog"
 	"github.com/prometheus/alertmanager/notify"
 	"github.com/prometheus/alertmanager/provider/mem"
@@ -282,9 +283,25 @@ func (a *App) setup() error {
 	if err != nil {
 		return fmt.Errorf("error creating notification log: %w", err)
 	}
+	nflBroadcast := func([]byte) {}
 	if peer != nil {
 		c := peer.AddState("nfl", notificationLog, reg)
+		nflBroadcast = c.Broadcast
 		notificationLog.SetBroadcast(c.Broadcast)
+	}
+
+	// Fork: state in Kubernetes ConfigMaps (internal/kubestate).
+	kst, kstStates := setupKubeState(opts, hostname, logger, reg)
+	if kst != nil {
+		notificationLog.SetBroadcast(func(b []byte) { nflBroadcast(b); kst.MarkDirty(kubestate.KeyNflog) })
+		restoreKubeState(kstStates, kubestate.KeyNflog, notificationLog, logger)
+		kst.AddSource(kubestate.KeyNflog, priorityNflog, false, func() ([]byte, error) {
+			b, err := notificationLog.MarshalBinary()
+			if err != nil {
+				return nil, err
+			}
+			return kubestate.CanonicalNflog(b)
+		})
 	}
 
 	wg.Go(func() {
@@ -320,9 +337,22 @@ func (a *App) setup() error {
 	if err != nil {
 		return fmt.Errorf("error creating silence: %w", err)
 	}
+	silBroadcast := func([]byte) {}
 	if peer != nil {
 		c := peer.AddState("sil", silences, reg)
+		silBroadcast = c.Broadcast
 		silences.SetBroadcast(c.Broadcast)
+	}
+	if kst != nil {
+		silences.SetBroadcast(func(b []byte) { silBroadcast(b); kst.MarkDirty(kubestate.KeySilences) })
+		restoreKubeState(kstStates, kubestate.KeySilences, silences, logger)
+		kst.AddSource(kubestate.KeySilences, prioritySilences, false, func() ([]byte, error) {
+			b, err := silences.MarshalBinary()
+			if err != nil {
+				return nil, err
+			}
+			return kubestate.CanonicalSilences(b)
+		})
 	}
 
 	// Start providers before the router potentially sends updates.
@@ -360,6 +390,9 @@ func (a *App) setup() error {
 		alerts.Close()
 		return nil
 	})
+	if kst != nil {
+		startKubeState(a, kst, kstStates, alerts, peer, logger)
+	}
 
 	// The reloader owns the swappable dispatcher/inhibitor. It is built
 	// further below (it needs apih, which needs the GroupFunc here), so

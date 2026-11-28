@@ -25,6 +25,7 @@ import (
 
 	"github.com/prometheus/alertmanager/cluster"
 	"github.com/prometheus/alertmanager/featurecontrol"
+	"github.com/prometheus/alertmanager/internal/kubestate"
 )
 
 // DefaultClusterAddr is the default listen address used when the operator
@@ -63,6 +64,10 @@ type Options struct {
 	PerAlertNameLimit           int
 	DispatchMaintenanceInterval time.Duration
 	DispatchStartDelay          time.Duration
+
+	// KubeState keeps silences, the notification log and alerts in
+	// Kubernetes ConfigMaps. Nil disables it. Fork-only.
+	KubeState *kubestate.Config
 
 	// Web server.
 	WebConfig                  *web.FlagConfig

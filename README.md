@@ -3,6 +3,13 @@
 [![Docker Repository on Quay](https://quay.io/repository/prometheus/alertmanager/status "Docker Repository on Quay")][quay]
 [![Docker Pulls](https://img.shields.io/docker/pulls/prom/alertmanager.svg?maxAge=604800)][hub]
 
+> [!NOTE]
+> This is the `kubestate` branch: Alertmanager v0.35.0 plus one opt-in flag,
+> `--state.kubernetes.enabled`, which keeps silences, the notification log
+> and firing alerts in a Kubernetes Secret or ConfigMap so that they survive
+> a restart of every replica. See [KUBESTATE.md](KUBESTATE.md). Images:
+> `ghcr.io/gecube/alertmanager:v0.35.0-kubestate.N`.
+
 The Alertmanager handles alerts sent by client applications such as the Prometheus server. It takes care of deduplicating, grouping, and routing them to the correct [receiver integrations](https://prometheus.io/docs/alerting/latest/configuration/#receiver) such as email, PagerDuty, OpsGenie, or many other [mechanisms](https://prometheus.io/docs/operating/integrations/#alertmanager-webhook-receiver) thanks to the webhook receiver. It also takes care of silencing and inhibition of alerts.
 
 * [Documentation](http://prometheus.io/docs/alerting/alertmanager/)

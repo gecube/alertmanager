@@ -1,0 +1,52 @@
+# Fork image: upstream Alertmanager plus internal/kubestate.
+#
+#   docker buildx build -f Dockerfile.kubestate --platform linux/arm64,linux/amd64 -t <repo>:v0.35.0-kubestate.1 .
+#
+# The web UI is not built here: the upstream release tarball for the same
+# version is downloaded and checked against its published sha256.
+
+FROM --platform=$BUILDPLATFORM golang:1.26 AS build
+ARG TARGETOS
+ARG TARGETARCH
+ARG UPSTREAM_VERSION=0.35.0
+ARG WEBUI_SHA256=c6af197ce7dbd85be0ac62b50e031eb17945385f782d12039d37f71b752b63db
+ARG FORK_VERSION=0.35.0-kubestate.1
+ARG REVISION=unknown
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN curl -fsSL -o /tmp/webui.tgz \
+      "https://github.com/prometheus/alertmanager/releases/download/v${UPSTREAM_VERSION}/alertmanager-web-ui-${UPSTREAM_VERSION}.tar.gz" \
+ && echo "${WEBUI_SHA256}  /tmp/webui.tgz" | sha256sum -c - \
+ && rm -rf ui/app/dist \
+ && tar xzf /tmp/webui.tgz -C ui/app
+RUN for bin in alertmanager amtool; do \
+      CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
+        -ldflags "-s -w \
+          -X github.com/prometheus/common/version.Version=${FORK_VERSION} \
+          -X github.com/prometheus/common/version.Revision=${REVISION} \
+          -X github.com/prometheus/common/version.Branch=kubestate \
+          -X github.com/prometheus/common/version.BuildUser=docker" \
+        -o /out/$bin ./cmd/$bin || exit 1; \
+    done
+
+FROM quay.io/prometheus/busybox:latest
+LABEL org.opencontainers.image.source="https://github.com/prometheus/alertmanager"
+LABEL org.opencontainers.image.description="Alertmanager with state in Kubernetes ConfigMaps (kubestate fork)"
+
+COPY --from=build /out/amtool       /bin/amtool
+COPY --from=build /out/alertmanager /bin/alertmanager
+COPY examples/ha/alertmanager.yml   /etc/alertmanager/alertmanager.yml
+
+RUN mkdir -p /alertmanager && \
+    chown -R nobody:nobody /etc/alertmanager /alertmanager && \
+    chmod -R g+w /alertmanager
+
+USER       nobody
+EXPOSE     9093
+WORKDIR    /alertmanager
+ENTRYPOINT [ "/bin/alertmanager" ]
+CMD        [ "--config.file=/etc/alertmanager/alertmanager.yml", \
+             "--storage.path=/alertmanager" ]

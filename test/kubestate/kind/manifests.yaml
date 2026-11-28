@@ -1,0 +1,225 @@
+# Two Alertmanagers on emptyDir that keep their state in a Secret, with the
+# narrowest RBAC: get and patch on one Secret created in advance.
+# run.sh RESOURCE=configmap turns the state object into a ConfigMap.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: am-test
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: alertmanager
+  namespace: am-test
+---
+# Created in advance, so the Role needs no create. The key below belongs to
+# someone else and must survive.
+apiVersion: v1
+kind: Secret # state-object
+metadata:
+  name: alertmanager-state
+  namespace: am-test
+type: Opaque # state-object
+stringData: # state-object
+  owner: platform team
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: alertmanager-state
+  namespace: am-test
+rules:
+  - apiGroups: [""]
+    resources: [secrets] # state-object
+    resourceNames: [alertmanager-state]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: alertmanager-state
+  namespace: am-test
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: alertmanager-state
+subjects:
+  - kind: ServiceAccount
+    name: alertmanager
+    namespace: am-test
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alertmanager-config
+  namespace: am-test
+data:
+  alertmanager.yml: |
+    route:
+      receiver: sink
+      group_by: [alertname]
+      group_wait: 5s
+      group_interval: 10s
+      repeat_interval: 4h
+    receivers:
+      - name: sink
+        webhook_configs:
+          - url: http://sink:8080/
+            send_resolved: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alertmanager
+  namespace: am-test
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: alertmanager
+  ports:
+    - name: web
+      port: 9093
+    - name: mesh
+      port: 9094
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: alertmanager
+  namespace: am-test
+spec:
+  serviceName: alertmanager
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: alertmanager
+  template:
+    metadata:
+      labels:
+        app: alertmanager
+    spec:
+      serviceAccountName: alertmanager
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+      containers:
+        - name: alertmanager
+          image: am-kubestate:kind
+          imagePullPolicy: Never
+          args:
+            - --config.file=/etc/alertmanager/alertmanager.yml
+            - --storage.path=/alertmanager
+            - --cluster.listen-address=0.0.0.0:9094
+            - --cluster.peer=alertmanager-0.alertmanager:9094
+            - --cluster.peer=alertmanager-1.alertmanager:9094
+            - --cluster.peer-timeout=3s
+            - --state.kubernetes.enabled
+            - --state.kubernetes.resource=secret # the default; state-object
+            - --state.kubernetes.restore-grace=30s
+            - --state.kubernetes.resync-interval=10s
+          ports:
+            - name: web
+              containerPort: 9093
+            - name: mesh
+              containerPort: 9094
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: web
+            periodSeconds: 2
+          volumeMounts:
+            - name: config
+              mountPath: /etc/alertmanager
+            - name: data
+              mountPath: /alertmanager
+      volumes:
+        - name: config
+          configMap:
+            name: alertmanager-config
+        - name: data
+          emptyDir: {}
+---
+# Webhook receiver that prints one line per notification.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sink
+  namespace: am-test
+spec:
+  selector:
+    matchLabels:
+      app: sink
+  template:
+    metadata:
+      labels:
+        app: sink
+    spec:
+      containers:
+        - name: sink
+          image: python:3.13-alpine
+          command:
+            - python3
+            - -u
+            - -c
+            - |
+              import http.server, json
+              class H(http.server.BaseHTTPRequestHandler):
+                  def do_POST(self):
+                      body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                      names = ",".join(sorted(a["labels"]["alertname"] for a in body["alerts"]))
+                      print("NOTIFY", body["status"], names, flush=True)
+                      self.send_response(200)
+                      self.end_headers()
+                  def log_message(self, *args):
+                      pass
+              http.server.HTTPServer(("", 8080), H).serve_forever()
+          ports:
+            - containerPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sink
+  namespace: am-test
+spec:
+  selector:
+    app: sink
+  ports:
+    - port: 8080
+---
+# Re-sends one firing alert to both replicas every 5s, like Prometheus.
+# Scaling it to zero is an alert resolving with nobody listening.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sender
+  namespace: am-test
+spec:
+  selector:
+    matchLabels:
+      app: sender
+  template:
+    metadata:
+      labels:
+        app: sender
+    spec:
+      containers:
+        - name: sender
+          image: curlimages/curl:8.11.1
+          command:
+            - sh
+            - -c
+            - |
+              trap 'exit 0' TERM
+              start=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+              while true; do
+                end=$(date -u -d @$(( $(date +%s) + 20 )) +%Y-%m-%dT%H:%M:%SZ)
+                for h in alertmanager-0.alertmanager alertmanager-1.alertmanager; do
+                  curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
+                    -d "[{\"labels\":{\"alertname\":\"KindTest\"},\"annotations\":{\"summary\":\"kind\"},\"startsAt\":\"$start\",\"endsAt\":\"$end\"}]" \
+                    "http://$h:9093/api/v2/alerts" || true
+                done
+                sleep 5 & wait $!
+              done

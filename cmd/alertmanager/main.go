@@ -104,6 +104,8 @@ func run() int {
 		featureFlags           = kingpin.Flag("enable-feature", fmt.Sprintf("Comma-separated experimental features to enable. Valid options: %s", strings.Join(featurecontrol.AllowedFlags, ", "))).Default("").String()
 	)
 
+	kubeStateConfig := registerKubeStateFlags(kingpin.CommandLine)
+
 	promslogConfig := promslog.Config{}
 	promslogflag.AddFlags(kingpin.CommandLine, &promslogConfig)
 	kingpin.CommandLine.UsageWriter(os.Stdout)
@@ -229,6 +231,8 @@ func run() int {
 		Flagger:    ff,
 		Reload:     reload,
 	}
+
+	opts.KubeState = kubeStateConfig()
 
 	if err := app.Run(ctx, opts); err != nil {
 		logger.Error("alertmanager exited with error", "err", err)

@@ -1,0 +1,90 @@
+name: kubestate
+
+on:
+  push:
+    branches: [kubestate]
+    tags: ["v*-kubestate.*"]
+  pull_request:
+    branches: [kubestate]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: Web UI from the upstream release
+        env:
+          UPSTREAM_VERSION: "0.35.0"
+          WEBUI_SHA256: c6af197ce7dbd85be0ac62b50e031eb17945385f782d12039d37f71b752b63db
+        run: |
+          curl -fsSL -o /tmp/webui.tgz "https://github.com/prometheus/alertmanager/releases/download/v${UPSTREAM_VERSION}/alertmanager-web-ui-${UPSTREAM_VERSION}.tar.gz"
+          echo "${WEBUI_SHA256}  /tmp/webui.tgz" | sha256sum -c -
+          tar xzf /tmp/webui.tgz -C ui/app
+      - name: Unit tests
+        run: go test -race ./internal/kubestate/... ./app/ ./nflog/ ./silence/
+      - name: End-to-end tests
+        run: go test -tags kubestate_e2e -count=1 -v ./test/kubestate/
+
+  kind:
+    # A real API server: RBAC limited to get and patch, field ownership,
+    # pods force-deleted, rolling restarts, the object deleted.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        resource: [secret, configmap]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: am-kubestate
+      - name: kind checks
+        env:
+          KEEP: "1" # the runner is thrown away anyway
+          RESOURCE: ${{ matrix.resource }}
+        run: test/kubestate/kind/run.sh
+
+  image:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [test, kind]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Version
+        id: v
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: echo "version=${REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.kubestate
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/alertmanager:${{ github.ref_name }}
+          build-args: |
+            FORK_VERSION=${{ steps.v.outputs.version }}
+            REVISION=${{ github.sha }}
